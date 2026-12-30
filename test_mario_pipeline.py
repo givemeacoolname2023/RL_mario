@@ -114,6 +114,58 @@ class Pipeline(unittest.TestCase):
         finally:
             env.close()
 
+    def test_castle_switch(self):
+        from unittest.mock import Mock
+        agents = [Mock(wraps=AlwaysRight()) for _ in range(3)]
+        frames = [(1, s, 40, True, False, 2) for s in (1, 2, 3, 4, 4, 4)]
+        frames.append((2, 1, 41, True, True, 2))
+        row = episode(MarioRewardWrapper(Sequence(frames)), agents[2], "relay4",
+                      lead=agents[0], third=agents[1], noop=1)
+        self.assertEqual([agent.predict.call_count for agent in agents], [3, 1, 2])
+        self.assertTrue(row["flawless"])
+        self.assertEqual(rank([row]), (0, 1, 40, 0))
+        self.assertEqual(summary([row])["relay4/2-1_reached"], 1)
+
+    def test_castle_requires_live_transition(self):
+        for frames in ([(1, 4, 1300, True, True, 2)],
+                       [(1, 4, 40, True, False, 2), (2, 1, 41, True, True, 1)],
+                       [(2, 2, 41, True, True, 2)]):
+            row = episode(MarioRewardWrapper(Sequence(frames)), AlwaysRight(), "relay4")
+            self.assertFalse(row["success"])
+
+    def test_castle_rejects_skipped_stage(self):
+        frames = [(1, 2, 40, True, False, 2), (1, 4, 40, True, False, 2),
+                  (2, 1, 40, True, True, 2)]
+        row = episode(MarioRewardWrapper(Sequence(frames)), AlwaysRight(), "relay4",
+                      lead=AlwaysRight(), third=AlwaysRight())
+        self.assertFalse(row["success"])
+        self.assertEqual(row["steps"], 2)
+
+    @unittest.skipUnless(all(Path(f"models/demos/{p}.npz").exists()
+                             for p in ("first-two", "relay-1-3", "relay-1-4")), "需要城堡示范")
+    def test_castle_replay_and_reset(self):
+        with np.load("models/demos/relay-1-4.npz") as data:
+            images, actions = data["obs"], data["actions"]
+        env = make_stage("relay4")
+        try:
+            env.reset()
+            for _ in range(100):
+                _, _, done, info = env.step(3)
+                if done:
+                    break
+            self.assertTrue(done and info["died"])
+            obs = env.reset()
+            for t, action in enumerate(actions):
+                np.testing.assert_array_equal(obs, images[t])
+                obs, _, done, info = env.step(action)
+                self.assertFalse(info["died"])
+                self.assertEqual(done, t == len(actions)-1)
+            self.assertEqual(info["cleared"], ["1-4"])
+            self.assertEqual((info["world"], info["stage"]), (2, 1))
+            np.testing.assert_array_equal(env.reset(), images[0])
+        finally:
+            env.close()
+
     def test_backtrack(self):
         route = Route([3] * 107, [(97, 1040), (98, 1052), (99, 1064), (107, 1160)])
         self.assertEqual(anchors(route), [(107, 1160), (99, 1064), (97, 1040)])

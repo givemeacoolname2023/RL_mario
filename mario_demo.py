@@ -8,7 +8,7 @@ import numpy as np
 import torch as th
 from stable_baselines3 import PPO
 
-from mario_env import make_stage, STAGES
+from mario_env import make_stage, STAGES, RELAYS
 from mario_search import auto_search
 from my_wrapper import level_key
 
@@ -48,7 +48,7 @@ def search(model, stage, x, horizon):
             if info["grounded"] and info["x_pos"] >= x:
                 env.capture()
                 break
-        if env.saved_stack is None:
+        if done or not info["grounded"] or info["x_pos"] < x:
             raise ValueError("策略未到达指定落脚点，请调低 --x 或更换权重")
         print(f"分支起点 x={info['x_pos']}, y={info['y_pos']}, 已执行 {len(prefix)} 步")
         baseline, _ = explore(env, model, [], horizon)
@@ -104,10 +104,10 @@ def replay(stage, actions, start, duration, expected, target, out, model_path,
             if info["died"] or (done and i != len(actions) - 1):
                 raise ValueError("回放提前结束，不保存")
         if expected is not None:
-            # 接力成功时 x 已切换到 1-4 的起点，不能和 1-3 最远落地坐标比较。
-            if stage == "relay" and expected[0]:
-                if not info["flag_get"] or level_key(info) != "1-4":
-                    raise ValueError("接力回放未能进入 1-4")
+            # 接力过关后 x 已切换到下一关起点，按关卡校验。
+            if stage in RELAYS and expected[0]:
+                if not info["flag_get"] or level_key(info) != RELAYS[stage][1]:
+                    raise ValueError(f"接力回放未能进入 {RELAYS[stage][1]}")
             elif (bool(info["flag_get"]), int(info["x_pos"])) != expected or not (
                     info["grounded"] or info["flag_get"]):
                 raise ValueError("从头重放未复现改进，拒绝保存")
@@ -157,7 +157,7 @@ def play_demo(path, headless=False):
         if (int(info["x_pos"]) != meta["end_x"] or level_key(info) != meta["end_level"]
                 or (meta.get("success") and not info["flag_get"])):
             raise ValueError("示范终点校验失败")
-        print(f"[动作回放] {len(actions)} 步，x={info['x_pos']}，举旗={info['flag_get']}")
+        print(f"[动作回放] {len(actions)} 步，关卡={level_key(info)}，x={info['x_pos']}，通关={info['flag_get']}")
         return info
     finally:
         env.close()
@@ -165,7 +165,7 @@ def play_demo(path, headless=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--stage", choices=(*STAGES, "relay"), default="1-3")
+    p.add_argument("--stage", choices=(*STAGES, *RELAYS), default="1-3")
     p.add_argument("--model", default="models/1-3/best_model.zip")
     p.add_argument("--x", type=int, default=597)
     p.add_argument("--horizon", type=int, default=45)
@@ -186,7 +186,8 @@ def main():
         p.error("自动搜索和教师导出不能同时启用")
     if args.stage == "full" and not args.teacher_through:
         p.error("局部搜索需要单关环境")
-    if args.teacher_through and args.stage not in ("full", args.teacher_through):
+    source = RELAYS[args.stage][0] if args.stage in RELAYS else args.stage
+    if args.teacher_through and source not in ("full", args.teacher_through):
         p.error("教师目标与环境不匹配")
     th.set_num_threads(1)
     model = PPO.load(args.model, device="cpu")

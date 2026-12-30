@@ -13,29 +13,42 @@ from my_wrapper import MarioRewardWrapper, SkipFrameWrapper, level_key
 
 STAGES = ("1-1", "1-2", "1-3", "1-4", "full")
 RELAY_PREFIX = Path("models/demos/first-two.npz")
+THIRD_PREFIX = Path("models/demos/relay-1-3.npz")
+RELAYS = {"relay": ("1-3", "1-4"), "relay4": ("1-4", "2-1")}
+PREFIXES = {"relay": (RELAY_PREFIX,), "relay4": (RELAY_PREFIX, THIRD_PREFIX)}
 
 
-def prepare_relay(env):
-    """用现有无损动作重建 full 的真实入口，模拟器存档只在本进程有效。"""
-    with np.load(RELAY_PREFIX, allow_pickle=False) as data:
+def prefix_actions(path, n_actions):
+    with np.load(path, allow_pickle=False) as data:
         meta = json.loads(str(data["metadata"]))
         actions = data["actions"]
-    if (meta.get("stage") != "full" or meta.get("target") != "1-2"
+    valid = (meta.get("stage") == "full" and meta.get("target") == "1-2"
+             if path == RELAY_PREFIX else
+             meta.get("stage") == "relay" and meta.get("success"))
+    if (not valid
             or actions.ndim != 1 or not actions.size or actions.dtype.kind not in "iu"
-            or actions.min() < 0 or actions.max() >= env.action_space.n):
-        raise ValueError(f"前两关示范格式错误: {RELAY_PREFIX}")
+            or actions.min() < 0 or actions.max() >= n_actions):
+        raise ValueError(f"接力示范格式错误: {path}")
+    return actions
+
+
+def prepare_relay(env, stage):
+    """按顺序回放各段动作，段间不 reset，保留 full 的真实帧栈。"""
     env.reset()
     visited = ["1-1"]
-    for t, action in enumerate(actions, 1):
-        _, _, done, info = env.step(action)
-        level = level_key(info)
-        if done or info["died"] or (level == "1-3" and t != len(actions)):
-            raise ValueError(f"前两关示范在第 {t} 步异常，未保存入口")
-        if level != visited[-1]:
-            visited.append(level)
-    if visited != ["1-1", "1-2", "1-3"] or info["x_pos"] != 40 or not info["grounded"]:
-        raise ValueError("未能无损顺序进入 1-3 起点，请重新生成 first-two.npz")
-    env.relay = True
+    for index, path in enumerate(PREFIXES[stage], 3):
+        actions = prefix_actions(path, env.action_space.n)
+        target = STAGES[index - 1]
+        for t, action in enumerate(actions, 1):
+            _, _, done, info = env.step(action)
+            level = level_key(info)
+            if done or info["died"] or (level == target and t != len(actions)):
+                raise ValueError(f"{path} 在第 {t} 步异常，未保存入口")
+            if level != visited[-1]:
+                visited.append(level)
+        if visited != list(STAGES[:index]) or info["x_pos"] != 40 or not info["grounded"]:
+            raise ValueError(f"{path} 未能无损顺序进入 {target} 起点")
+    env.relay = RELAYS[stage]
     env.capture()
 
 
@@ -50,7 +63,7 @@ class MarioStack(gym.Wrapper):
         self.rng = np.random.default_rng(seed)
         self.saved_stack = None
         self.full = full
-        self.relay = False
+        self.relay = None
 
     def capture(self):
         self.unwrapped._backup()
@@ -83,11 +96,11 @@ class MarioStack(gym.Wrapper):
         if self.full and info["world"] > 1:
             done = True
         if self.relay:
-            # full 会自动重生。接力训练只给一次机会，必须实际进入 1-4。
-            success = level_key(info) == "1-4" and not info["died"]
-            done = done or info["died"] or level_key(info) != "1-3"
+            source, target = self.relay
+            success = level_key(info) == target and not info["died"]
+            done = done or info["died"] or level_key(info) != source
             info["flag_get"] = success
-            info["cleared"] = ["1-3"] if success else []
+            info["cleared"] = [source] if success else []
         self.stack = np.concatenate((self.stack[:, :, 1:], frame), axis=2)
         if (self.start_x and self.saved_stack is None and info["grounded"]
                 and not info["died"] and info["x_pos"] >= self.start_x):
@@ -98,9 +111,9 @@ class MarioStack(gym.Wrapper):
 
 def make_stage(stage, time_penalty=0.01, death_penalty=15., landing_share=0.,
                start_x=0, random_noop=0, seed=0):
-    if stage not in (*STAGES, "relay") or (stage in ("full", "relay") and start_x):
+    full = stage == "full" or stage in RELAYS
+    if stage not in (*STAGES, *RELAYS) or (full and start_x):
         raise ValueError(f"无效关卡或检查点设置: {stage}, {start_x}")
-    full = stage in ("full", "relay")
     suffix = "" if full else "-" + stage
     env = gym_super_mario_bros.make(f"SuperMarioBros{suffix}-v2")
     env = SkipFrameWrapper(JoypadSpace(env, SIMPLE_MOVEMENT), skip=4)
@@ -108,9 +121,9 @@ def make_stage(stage, time_penalty=0.01, death_penalty=15., landing_share=0.,
                              landing_share=landing_share, single_stage=not full)
     env = ResizeObservation(GrayScaleObservation(env, keep_dim=True), (84, 84))
     env = MarioStack(env, start_x, 0, seed, full=full)
-    if stage == "relay":
+    if stage in RELAYS:
         try:
-            prepare_relay(env)
+            prepare_relay(env, stage)
         except Exception:
             env.close()
             raise

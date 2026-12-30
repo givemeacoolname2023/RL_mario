@@ -14,7 +14,7 @@ from stable_baselines3.common.utils import get_linear_fn
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecEnvWrapper, VecMonitor
 
 from mario_bc import Demonstrations, ImitationCallback
-from mario_env import make_stage, STAGES, RELAY_PREFIX
+from mario_env import make_stage, STAGES, RELAYS, PREFIXES
 from mario_eval import ProgressEval, evaluate, summary
 
 DEFAULTS = {
@@ -25,6 +25,7 @@ DEFAULTS = {
     "full": "models/full/best_model.zip",
     "mixed": "models/full/best_model.zip",
     "relay": "models/1-3/20261230-161152-292662/best_model.zip",
+    "relay4": "models/relay/20261230-213637-827007/best_model.zip",
 }
 
 # RND 仅用于训练，评估始终使用外部奖励。
@@ -204,8 +205,8 @@ def run(args):
         print(f"[训练] {args.stages} 起点={args.resume} 输出={folder}")
         model = build_model(args, env, str(log))
         targets = list(dict.fromkeys(args.stages))
-        if args.stage == "relay":
-            targets.append("1-3")
+        if args.stage in RELAYS:
+            targets.append(RELAYS[args.stage][0])
         if args.stage == "mixed" and "full" not in targets:
             targets.append("full")
         progress = ProgressEval(folder, targets, args)
@@ -214,7 +215,7 @@ def run(args):
                                         save_path=str(folder / "checkpoints"),
                                         name_prefix=args.stage)]
         if demos:
-            callbacks.append(ImitationCallback(demos, args.bc_warmup, args.bc_steps, args.bc_lr))
+            callbacks.insert(0, ImitationCallback(demos, args.bc_warmup, args.bc_steps, args.bc_lr))
         model.learn(total_timesteps=int(args.timesteps), callback=callbacks,
                     tb_log_name="PPO", reset_num_timesteps=True)
         model.save(folder / "final")
@@ -230,7 +231,8 @@ def parse_args(argv=None):
     mode.add_argument("--check", action="store_true", help="只做输入检查和前向计算")
     mode.add_argument("--eval", action="store_true", help="只使用已有权重评估")
     p.add_argument("--stage", choices=list(DEFAULTS), default="1-2")
-    p.add_argument("--lead-model", help="仅 --stage relay --eval，从 1-1 实时控制前两关")
+    p.add_argument("--lead-model", help="接力评估时从 1-1 实时控制前两关")
+    p.add_argument("--third-model", help="relay4 实时评估时控制 1-3 的策略")
     p.add_argument("--mix", default="1-1,1-2,1-3,1-3", help="mixed 模式下每个 worker 的环境")
     resume = p.add_mutually_exclusive_group()
     resume.add_argument("--resume")
@@ -269,12 +271,19 @@ def parse_args(argv=None):
     p.add_argument("--headless", action="store_true")
     p.add_argument("--delay", type=float, default=0.05)
     a = p.parse_args(argv)
-    if a.lead_model and not (a.eval and a.stage == "relay" and Path(a.lead_model).is_file()):
-        p.error("--lead-model 需要已有权重且仅支持 --stage relay --eval")
-    if a.stage == "relay" and not a.lead_model:
-        if not RELAY_PREFIX.is_file():
-            p.error(f"缺少前两关示范 {RELAY_PREFIX}")
-        a.prefix = str(RELAY_PREFIX)
+    if a.lead_model and not (a.eval and a.stage in RELAYS and Path(a.lead_model).is_file()):
+        p.error("--lead-model 需要已有权重且仅支持 relay 或 relay4 的 --eval")
+    if bool(a.third_model) != bool(a.stage == "relay4" and a.lead_model):
+        p.error("relay4 实时评估须同时指定 --lead-model 和 --third-model")
+    if a.third_model and not Path(a.third_model).is_file():
+        p.error(f"找不到 1-3 权重 {a.third_model}")
+    if a.stage in RELAYS and not a.lead_model:
+        for path in PREFIXES[a.stage]:
+            if not path.is_file():
+                p.error(f"缺少接力示范 {path}")
+        a.prefix = str(PREFIXES[a.stage][0])
+        if a.stage == "relay4":
+            a.third_prefix = str(PREFIXES[a.stage][1])
     if not 0 <= a.bc_hard_mix < 1 or a.bc_probe_step < 0:
         p.error("--bc-hard-mix 需要在 [0,1) 内，--bc-probe-step 不能为负")
     if (a.bc_hard_mix or a.bc_probe_step) and (not a.demo or a.eval):
@@ -294,7 +303,7 @@ def parse_args(argv=None):
         p.error("步数和奖励权重不能为负")
     if not (0 <= a.landing_share <= 1 and 0 <= a.frontier_prob <= 1 and 0 < a.gamma <= 1):
         p.error("请检查落地比例、检查点比例和 gamma")
-    if bool(a.start_x) != bool(a.frontier_prob) or (a.start_x and a.stage in ("mixed", "full", "relay")):
+    if bool(a.start_x) != bool(a.frontier_prob) or (a.start_x and a.stage in ("mixed", "full", *RELAYS)):
         p.error("检查点仅用于单关，请同时指定 --start-x 和 --frontier-prob")
     if a.eval and a.no_resume:
         p.error("评估需要已有权重")
@@ -313,8 +322,9 @@ def main(argv=None):
         print(f"[评估] {args.resume}")
         model = PPO.load(args.resume, device=args.device)
         lead = PPO.load(args.lead_model, device=args.device) if args.lead_model else None
+        third = PPO.load(args.third_model, device=args.device) if args.third_model else None
         stages = args.stages + (["full"] if args.stage == "mixed" else [])
-        rows = evaluate(model, stages, args.episodes, lead=lead, render=not args.headless,
+        rows = evaluate(model, stages, args.episodes, lead=lead, third=third, render=not args.headless,
                         delay=args.delay, show_x=args.show_x, probe_x=args.probe_x)
         for row in rows:
             print(json.dumps(row))

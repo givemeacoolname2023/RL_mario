@@ -33,6 +33,9 @@ class SkipFrameWrapper(gym.Wrapper):
         info["flag_levels"] = flags
         info["flag_get"] = bool(flags)
         info["grounded"] = grounded(self) and not done
+        # 1-4 落入岩浆时 y 从 0 回绕到画面外，重生帧也不能记作落地。
+        if level_key(info) == "1-4" and (info["y_pos"] >= 240 or death_x is not None):
+            info["grounded"] = False
         info["death_x"] = death_x
         return obs, total, done, info
 

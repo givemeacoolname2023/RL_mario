@@ -10,6 +10,52 @@
 
 在项目根目录运行，使用原有 RL_mario 环境和本地权重。旧的 `train_model.py` 仍用于从头训练。新流程用 `train_twice.py`，支持 1-1 至 1-4、完整游戏 full 和多关卡 mixed。
 
+### 从真实入口训练 1-4 城堡
+
+`relay4` 用完整游戏依次回放 `models/demos/first-two.npz` 和 `models/demos/relay-1-3.npz`。每个进程仅在初始化时执行这 1250 步。首次进入 1-4 后保存模拟器、四帧观测和进度状态，每次丢命结束本局。只有进入 2-1 才算成功。接力评估和独立 1-4 评估分别记录。
+
+首轮从 1-3 接力模型 `models/relay/20261230-213637-827007/best_model.zip` 开始，使用本地 206 步城堡示范。先检查，正式训练时去掉末尾的 `--check`。训练结果单独写入 `models/relay4/<时间戳>/`。
+
+```powershell
+python train_twice.py --stage relay4 --demo models/demos/relay-1-4.npz --bc-warmup 100 --bc-hard-mix 0.75 --landing-share 0.8 --lr-start 0.00005 --lr-end 0.00001 --timesteps 300000 --eval-freq 10000 --n-eval-episodes 3 --patience 10 --check
+```
+
+第 0 步分别记录初始模型（`baseline`）和 BC 预热后（`bc_warmup`）的表现。排名依次比较无延迟接力成功次数、全部接力成功次数、接力中 1-4 最远安全坐标之和、单独 1-4 成功次数。三个评估起手的延迟是 0、1、2 个决策。固定入口的结果只适用于该路线。
+
+训练后，从起点实时验证三个模型的接力。此命令不使用示范或读档，去掉 `--headless` 可观看。把路径中的时间戳替换为本轮输出目录名。
+
+```powershell
+$checkpoint = 'models/relay4/替换为实验时间戳/best_model.zip'
+python train_twice.py --stage relay4 --eval --resume $checkpoint --lead-model models/full/best_model.zip --third-model models/relay/20261230-213637-827007/best_model.zip --headless
+```
+
+#### 离线示范验证与搜索
+
+`models/` 由 Git 忽略。仅有前三关动作文件和本地 1-3 接力权重时，可在项目根目录运行以下 Python 片段重建城堡示范。下列动作来自分段搜索，仅用于离线生成训练数据。输出文件必须不存在，回放需通过实际进入 2-1 的校验。
+
+```python
+from pathlib import Path
+import torch
+from stable_baselines3 import PPO
+from mario_demo import replay
+
+torch.set_num_threads(1)
+path = "models/relay/20261230-213637-827007/best_model.zip"
+model = PPO.load(path, device="cpu")
+# 每组为连续向右跑的决策数和紧接着按住向右跑跳的决策数。
+runs = [(18, 4), (11, 6), (3, 6), (48, 6), (6, 6), (8, 6), (23, 6), (4, 6), (28, 6)]
+actions = [a for run, jump in runs for a in [3]*run + [4]*jump] + [3]*5
+replay("relay4", actions, 0, 0, (True, 2261), None,
+       Path("models/demos/relay-1-4.npz"), path, model=model, baseline_x=117)
+```
+
+第一条命令逐帧验证示范。第二条可选命令另行搜索候选路线，尝试不同起跳点、连续跳、等待和后退。搜索可能只找到部分路线，检查输出中的 `success` 和 `end_level`。
+
+```powershell
+python mario_demo.py --replay models/demos/relay-1-4.npz --headless
+python mario_demo.py --stage relay4 --model models/relay/20261230-213637-827007/best_model.zip --auto --horizon 60 --rounds 12 --out models/demos/castle-candidate.npz
+```
+
 ### 从 1-2 真实切关状态练习 1-3
 
 `relay` 使用完整游戏。每个进程初始化时从 1-1 回放 `models/demos/first-two.npz` 的 1011 步动作，检查无损顺序进入 1-3 后保存模拟器状态、四帧画面和奖励起点。每次重试直接恢复，第一次掉命即结束，实际进入 1-4 才算成功。前两关只用于重建入口，不参与梯度更新。当前固定入口对应 `models/full/best_model.zip` 的无延迟路线。

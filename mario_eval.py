@@ -7,23 +7,30 @@ import numpy as np
 import torch as th
 from stable_baselines3.common.callbacks import BaseCallback
 
-from mario_env import make_stage, STAGES
+from mario_env import make_stage, STAGES, RELAYS
 from my_wrapper import level_key
 
 
 def episode(env, model, stage, noop=0, render=False, delay=0, show_x=False,
-            probe_x=597, max_steps=12000, lead=None):
+            probe_x=597, max_steps=12000, lead=None, third=None):
+    if (third is not None) != (stage == "relay4" and lead is not None):
+        raise ValueError("从 1-1 实时接力至 2-1 需要前两关和 1-3 两份策略")
     obs = env.reset()
-    initial = "1-1" if stage == "full" or lead is not None else (
-        "1-3" if stage == "relay" else stage)
+    source = RELAYS[stage][0] if stage in RELAYS else stage
+    initial = "1-1" if stage == "full" or lead is not None else source
+    if stage in RELAYS:
+        expected = list(RELAYS[stage])
+        if lead is not None:
+            expected = list(STAGES[:STAGES.index(source)]) + expected
     waiting = noop
     reached, cleared, deaths, probes = [initial], [], [], []
     positions, safe = {}, {}
     total = 0.
     previous = None
     for step in range(1, max_steps + 1):
-        if lead is not None and "1-3" not in reached:
-            action = int(lead.predict(obs, deterministic=True)[0].item())
+        if lead is not None and source not in reached:
+            actor = third if reached[-1] == "1-3" else lead
+            action = int(actor.predict(obs, deterministic=True)[0].item())
         elif waiting:
             action = 0
             waiting -= 1
@@ -57,10 +64,9 @@ def episode(env, model, stage, noop=0, render=False, delay=0, show_x=False,
             time.sleep(delay)
         success = (level == "2-1" and reached[:5] == list(STAGES[:4]) + ["2-1"]
                    if stage == "full" else stage in cleared)
-        if stage == "relay":
-            expected = list(STAGES[:4]) if lead is not None else ["1-3", "1-4"]
-            success = reached == expected and not deaths
-            done = done or bool(deaths) or reached != expected[:len(reached)]
+        if stage in RELAYS:
+            success = reached == expected and level == expected[-1] and not deaths
+            done = done or bool(deaths) or level != reached[-1] or reached != expected[:len(reached)]
         if success or done or level == "2-1":
             break
     return dict(stage=stage, noop=noop, success=success, flawless=success and not deaths,
@@ -71,9 +77,9 @@ def episode(env, model, stage, noop=0, render=False, delay=0, show_x=False,
 def evaluate(model, stages, count=1, lead=None, relay_env=None, **options):
     rows = []
     for stage in dict.fromkeys(stages):
-        if lead is not None and stage != "relay":
-            raise ValueError("实时接力仅适用于 relay")
-        env = relay_env if stage == "relay" and relay_env is not None else make_stage(
+        if lead is not None and stage not in RELAYS:
+            raise ValueError("实时接力仅适用于 relay 或 relay4")
+        env = relay_env if stage in RELAYS and relay_env is not None and lead is None else make_stage(
             "full" if lead is not None else stage)
         try:
             # 第一局无延迟，额外的评估局用同一组固定延迟，保证跨轮可比。
@@ -91,11 +97,13 @@ def summary(rows):
         group = [r for r in rows if r["stage"] == mode]
         for field in ("success", "flawless", "steps", "reward"):
             metrics[f"{mode}/{field}"] = float(np.mean([r[field] for r in group]))
-        for stage in (STAGES[:4] if mode in ("full", "relay") else [mode]):
+        for stage in (STAGES[:4] if mode == "full" or mode in RELAYS else [mode]):
             for field in ("cleared", "reached"):
                 metrics[f"{mode}/{stage}_{field}"] = float(np.mean([stage in r[field] for r in group]))
             for field in ("x", "safe"):
                 metrics[f"{mode}/{stage}_{field}"] = float(np.mean([r[field].get(stage, 0) for r in group]))
+        if mode == "relay4":
+            metrics["relay4/2-1_reached"] = float(np.mean(["2-1" in r["reached"] for r in group]))
         if mode in ("1-3", "full", "relay"):
             # 统一按最远落地统计。成功举旗也视为已越过检查位置。
             for mark in (808, 1160, 1292, 1480, 1900, 2100):
@@ -109,13 +117,14 @@ def summary(rows):
 
 
 def rank(rows):
-    relay = [r for r in rows if r["stage"] == "relay"]
+    relay = [r for r in rows if r["stage"] in RELAYS]
     if relay:
+        source = RELAYS[relay[0]["stage"]][0]
         # 首要目标是接手后立即过关，再比较延迟下的表现和单关保留情况。
         return (sum(r["success"] for r in relay if r["noop"] == 0),
                 sum(r["success"] for r in relay),
-                sum(r["safe"].get("1-3", 0) for r in relay),
-                sum(r["success"] for r in rows if r["stage"] == "1-3"))
+                sum(r["safe"].get(source, 0) for r in relay),
+                sum(r["success"] for r in rows if r["stage"] == source))
     # 优先完整通关、顺序进度和独立通关，最后才比较安全落地距离。
     full = [r for r in rows if r["stage"] == "full"]
     return (sum(r["success"] for r in full),
@@ -134,7 +143,7 @@ class ProgressEval(BaseCallback):
         self.deaths = Counter()
         self.relay_env = None
 
-    def measure(self):
+    def measure(self, phase="ppo"):
         rows = evaluate(self.model, self.stages, self.args.n_eval_episodes,
                         probe_x=self.args.probe_x, relay_env=self.relay_env)
         scores = summary(rows)
@@ -144,18 +153,21 @@ class ProgressEval(BaseCallback):
         if self.best is None or key > self.best:
             self.best, self.stale = key, 0
             self.model.save(self.path / "best_model")
-        else:
+        elif phase == "ppo":
             self.stale += 1
         self.last_eval = self.model.num_timesteps
-        entry = dict(steps=self.last_eval, rank=key, scores=scores, episodes=rows,
+        entry = dict(steps=self.last_eval, phase=phase, rank=key, scores=scores, episodes=rows,
                      rollout_deaths=dict(self.deaths), stale=self.stale)
         with (self.path / "eval.jsonl").open("a", encoding="utf-8") as f:
             print(json.dumps(entry), file=f)
         self.deaths.clear()
-        print(f"[评估] 步数={self.last_eval} 排名={key} 连续未改善={self.stale}")
+        print(f"[评估] 阶段={phase} 步数={self.last_eval} 排名={key} 连续未改善={self.stale}")
         if "relay" in self.stages:
             print(f"[接力] 无延迟进入 1-4={bool(key[0])} 所有起手成功={scores['relay/success']:.0%} "
                   f"1-3 平均落地 x={scores['relay/1-3_safe']:.1f}")
+        if "relay4" in self.stages:
+            print(f"[城堡接力] 无延迟进入 2-1={bool(key[0])} 接力成功={scores['relay4/success']:.0%} "
+                  f"1-4 平均落地 x={scores['relay4/1-4_safe']:.1f} 独立通关={scores['1-4/success']:.0%}")
         if "1-3" in self.stages:
             print(f"[1-3] 平均落地 x={scores['1-3/1-3_safe']:.1f} "
                   f"到达 x≥808 {scores['1-3/1-3_landed_808']:.0%} "
@@ -163,9 +175,17 @@ class ProgressEval(BaseCallback):
                   f"通关 {scores['1-3/success']:.0%}")
 
     def _on_training_start(self):
-        if "relay" in self.stages:
-            self.relay_env = make_stage("relay")
-        self.measure()
+        for stage in self.stages:
+            if stage in RELAYS:
+                self.relay_env = make_stage(stage)
+                break
+        self.measure("baseline")
+
+    def _on_rollout_start(self):
+        # 回调顺序保证 BC 预热已完成，此时尚未采集第一个 PPO rollout。
+        if ("relay4" in self.stages and self.model.num_timesteps == 0
+                and self.args.demo and self.args.bc_warmup):
+            self.measure("bc_warmup")
 
     def close(self):
         if self.relay_env is not None:
